@@ -144,7 +144,9 @@ def sql_execmany(sql: str, rows: Iterable[tuple[Any, ...]]) -> None:
 # ----------------------------
 # SMPS (Share–Momentum Point System) helpers
 # ----------------------------
-SMPS_METHOD_VERSION = "SMPS_v2_70_20_10"
+SMPS_METHOD_VERSION = "SMPS_v2_70_20_10_DEBUT_2WK_TOP15"
+SMPS_DEBUT_MIN_T10_WEEKS = 2
+SMPS_DEBUT_MAX_RAW_RANK = 15
 SMPS_START_MONTH = "2001-04"  # first monthly chart in the grossing era
 SMPS_OFFICIAL_DUAL_END_MONTH = "2025-01"  # Apr 2001 → Jan 2025: Official + SMPS
 
@@ -1033,6 +1035,7 @@ def _compute_show_month_metrics(db_path: str, db_mtime: float, include_bonuses: 
                 "imprint_2",
                 "month_gross_millions",
                 "weeks_in_month",
+                "t10_weeks_in_month",
                 "first2_avg_millions",
                 "last2_avg_millions",
                 "prev_month_gross_millions",
@@ -1092,6 +1095,50 @@ def _compute_show_month_metrics(db_path: str, db_mtime: float, include_bonuses: 
         .reset_index(drop=True)
     )
 
+    # Count actual weekly T-10 chart appearances for each show/month. Keep this
+    # separate from the gross base because optional bonus rows can exist without
+    # a corresponding T-10 chart appearance.
+    con = sqlite3.connect(db_path)
+    try:
+        appearances = pd.read_sql_query(
+            """
+            SELECT DISTINCT
+              date(week_ending) AS week_ending,
+              show_id
+            FROM t10_entry
+            WHERE week_ending IS NOT NULL
+              AND show_id IS NOT NULL
+            """,
+            con,
+        )
+    finally:
+        con.close()
+
+    if not appearances.empty:
+        appearances["week_ending_dt"] = pd.to_datetime(appearances["week_ending"], errors="coerce")
+        appearances = appearances.dropna(subset=["week_ending_dt"]).copy()
+        appearances = appearances[
+            appearances["week_ending_dt"].dt.date >= GROSS_TRACKING_START
+        ].copy()
+        appearances = _apply_chart_month_logic(
+            appearances,
+            week_dt_col="week_ending_dt",
+            week_str_col="week_ending",
+        )
+        appearances = (
+            appearances.groupby(["month", "show_id"], as_index=False)
+            .agg(t10_weeks_in_month=("week_ending", "nunique"))
+        )
+        agg = agg.merge(appearances, on=["month", "show_id"], how="left")
+    else:
+        agg["t10_weeks_in_month"] = 0
+
+    agg["t10_weeks_in_month"] = (
+        pd.to_numeric(agg["t10_weeks_in_month"], errors="coerce")
+        .fillna(0)
+        .astype(int)
+    )
+
     # Prev-month gross per show
     agg = agg.sort_values(["show_id", "month_ord"]).reset_index(drop=True)
     agg["prev_month_gross_millions"] = agg.groupby("show_id")["month_gross_millions"].shift(1).fillna(0.0)
@@ -1101,7 +1148,7 @@ def _compute_show_month_metrics(db_path: str, db_mtime: float, include_bonuses: 
 
 @st.cache_data(show_spinner=False)
 def _compute_smps_history(db_path: str, db_mtime: float, include_bonuses: bool) -> dict[str, pd.DataFrame]:
-    """Compute SMPS_v1 charts for every chart-month (Apr 2001 → latest)."""
+    """Compute SMPS monthly charts for every chart-month (Apr 2001 → latest)."""
     metrics = _compute_show_month_metrics(db_path, db_mtime, include_bonuses)
     if metrics.empty:
         return {}
@@ -1182,6 +1229,12 @@ def _compute_smps_history(db_path: str, db_mtime: float, include_bonuses: bool) 
         f2 = {int(r.show_id): float(r.first2_avg_millions) for r in mdf.itertuples(index=False)}
         l2 = {int(r.show_id): float(r.last2_avg_millions) for r in mdf.itertuples(index=False)}
         prevg = {int(r.show_id): float(r.prev_month_gross_millions) for r in mdf.itertuples(index=False)}
+        # Preserve the actual weekly T-10 appearance count through the scoring stage
+        # so the debut gate can evaluate each first-time candidate correctly.
+        t10_weeks = {
+            int(r.show_id): int(getattr(r, "t10_weeks_in_month", 0) or 0)
+            for r in mdf.itertuples(index=False)
+        }
 
         grossing_ids = {sid for sid, g in gross.items() if g > 0}
         prev_ids: set[int] = set(prev_chart["show_id"].astype(int).tolist()) if prev_chart is not None else set()
@@ -1261,6 +1314,7 @@ def _compute_smps_history(db_path: str, db_mtime: float, include_bonuses: bool) 
                     "heat_raw": heat_raw,
                     "inactive_streak": int(inactive.get(sid, 0)),
                     "points_share": pts_share,
+                    "t10_weeks_in_month": int(t10_weeks.get(sid, 0)),
                 }
             )
 
@@ -1382,14 +1436,10 @@ def _compute_smps_history(db_path: str, db_mtime: float, include_bonuses: bool) 
             ascending=[False, False, False, False, True],
         ).reset_index(drop=True)
 
-        # Traditional official Monthly T-25 entry-placement rules:
-        #   1) First-time debuts cannot enter at #24 or #25.
-        #   2) Re-entries cannot re-enter at #1.
-        #
-        # These rules are applied after the raw SMPS score sort, before final positions
-        # are assigned. Debuts are shows that have never appeared on an earlier SMPS
-        # Top 25. Re-entries are shows that have appeared before, missed the previous
-        # month, and are returning this month.
+        # Monthly T-25 entry rules are applied after the raw SMPS score sort and
+        # before final chart positions are assigned. A debut is a show that has
+        # never appeared on an earlier SMPS Top 25; a re-entry has charted before,
+        # missed the previous month, and is returning now.
         df["smps_raw_rank"] = np.arange(1, len(df) + 1)
         if "show_id" in df.columns:
             _sid = pd.to_numeric(df["show_id"], errors="coerce").fillna(-1).astype(int)
@@ -1401,6 +1451,27 @@ def _compute_smps_history(db_path: str, db_mtime: float, include_bonuses: bool) 
             df["is_reentry"] = False
             df["is_debut"] = False
 
+        # New-debut eligibility gate:
+        #   - A first-time debut needs at least 2 actual T-10 weekly appearances
+        #     in the grossing month.
+        #   - Its raw SMPS rank must be #15 or better.
+        # If either condition fails, withhold the show from this month's chart.
+        # Because withheld shows are never added to ever_charted, they remain
+        # first-time debut candidates and are evaluated again next month using
+        # that month's fresh T-10 gross/score data.
+        _t10_weeks = pd.to_numeric(
+            df.get("t10_weeks_in_month", pd.Series(0, index=df.index)),
+            errors="coerce",
+        ).fillna(0)
+        _hold_one_week = df["is_debut"].astype(bool) & (_t10_weeks < SMPS_DEBUT_MIN_T10_WEEKS)
+        _hold_below_15 = df["is_debut"].astype(bool) & (
+            pd.to_numeric(df["smps_raw_rank"], errors="coerce") > SMPS_DEBUT_MAX_RAW_RANK
+        )
+        df["debut_held"] = _hold_one_week | _hold_below_15
+        df["debut_hold_one_week"] = _hold_one_week
+        df["debut_hold_below_15"] = _hold_below_15
+        df = df.loc[~df["debut_held"]].copy().reset_index(drop=True)
+
         # Re-entry #1 guardrail: promote the highest non-reentry candidate above a
         # raw #1 re-entry. Debuts are allowed to debut at #1; incumbents are allowed
         # to hold or climb to #1.
@@ -1410,16 +1481,10 @@ def _compute_smps_history(db_path: str, db_mtime: float, include_bonuses: bool) 
                 _promote_idx = int(_non_reentry[0])
                 df = pd.concat([df.loc[[_promote_idx]], df.drop(index=_promote_idx)], ignore_index=True)
 
-        # Debut #24/#25 guardrail: when filling the final Top 25, skip first-time
-        # debuts that would land at #24 or #25 and continue looking for the next
-        # eligible previously-charted candidate. If there are not enough eligible
-        # candidates, the chart may finish with fewer than 25 rows rather than
-        # forcing a prohibited low-position debut.
+        # Fill the final Top 25 from the remaining eligible candidates. The
+        # #15 debut ceiling above subsumes the former #24/#25 debut restriction.
         _selected_idx: list[int] = []
         for _idx, _row in df.iterrows():
-            _next_pos = len(_selected_idx) + 1
-            if _next_pos in (24, 25) and bool(_row.get("is_debut", False)):
-                continue
             _selected_idx.append(_idx)
             if len(_selected_idx) >= 25:
                 break
@@ -2173,7 +2238,7 @@ def tab_monthly_smps_t25():
     st.caption(
         "SMPS_v2 = Share (70; ratio-based to the running record monthly max (no rounding) with exponent 1.4) + Breakout (20) + Heat (10) + carryover (0-gross months only) + continuity bonus (active incumbents). "
         "Floors use PERCENTILE.INC (10th percentile). Zombie rule: 4 consecutive 0-gross chart-months => ineligible. "
-        "Entry rules: debuts cannot enter at #24/#25; re-entries cannot re-enter at #1."
+        "Debut rule: first-time debuts need at least 2 T-10 weekly appearances and a raw SMPS rank of #15 or better; otherwise they are held off until the next monthly cycle. Re-entries cannot re-enter at #1."
     )
 
     include_bonuses = st.checkbox(
@@ -2412,8 +2477,8 @@ def tab_monthly_smps_t25():
             st.success(f"Saved SMPS {pick} to monthly_chart.")
 
     with c2:
-        with st.expander("Backfill: write ALL SMPS months to DB (SMPS_v1)"):
-            st.warning("This writes/overwrites SMPS_v1 rows in monthly_chart for every month in history.")
+        with st.expander("Backfill: write ALL SMPS months to DB (current SMPS method)"):
+            st.warning(f"This writes/overwrites {SMPS_METHOD_VERSION} rows in monthly_chart for every month in history.")
             if st.button("Run full SMPS backfill", key="smps_write_all"):
                 prog = st.progress(0)
                 for i, m2 in enumerate(months, start=1):
